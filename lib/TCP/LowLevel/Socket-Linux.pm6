@@ -35,6 +35,9 @@ has Int      $.bound-port;
 has States:D $.state      is rw = SOCKET_CLOSED;
 has Str:D    %!md5;
 
+# connect() hands $!socket-fd to this connection, which owns it from then on.
+has TCP::LowLevel::Socket-Connection-Linux $!connection;
+
 # Supported Domains (Address Families)
 enum AddrInfo-Family (
     AF_UNSPEC                   => 0;
@@ -310,6 +313,7 @@ method connect(Str:D $host, Int:D $port where ^(2¹⁶), Bool :$bin -->Promise:D
                 :peer-family($addrinfo.ai_family),
                 :socket-fd($!socket-fd),
             );
+            $!connection = $conn;
             self.freeaddrinfo($addrinfo);
             
             $promise.keep($conn);
@@ -387,10 +391,16 @@ method close(-->Nil) {
         die("Socket is not closable");
     }
 
-    my $rv = native-close($!socket-fd);
-    if $rv { die("close failed") }
+    # Closing a descriptor the connection owns would close whatever has since
+    # been given that number, so let the connection do it.
+    with $!connection {
+        .close;
+    } else {
+        my $rv = native-close($!socket-fd);
+        if $rv { die("close failed") }
+    }
 
-    $!socket-fd = 0;
+    $!socket-fd = -1;
     $!state     = SOCKET_CLOSED;
 }
 
@@ -573,6 +583,10 @@ method supports-md5(-->Bool:D) {
 }
 
 submethod DESTROY {
+    # A connection outlives the socket it was made on, and closes the
+    # descriptor from its own finalizer.
+    return if $!connection.defined;
+
     if self.state ≠ SOCKET_CLOSED { self.close }
     CATCH {
         default { }
